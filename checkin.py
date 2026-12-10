@@ -1,5 +1,6 @@
 # 导入所需依赖库
-import requests       # 用于发送HTTP请求
+import cloudscraper    # 用于自动绕过Cloudflare基础人机验证
+import requests       # 保留用于类型注解（cloudscraper响应完全兼容requests）
 import json           # 用于解析JSON格式的响应数据
 import os             # 用于读取系统环境变量
 import logging        # 用于日志输出
@@ -128,7 +129,7 @@ def load_config() -> Tuple[str, List[str], str]:
 
 def make_request(url: str, method: str, headers: Dict[str, str], data: Optional[Dict] = None, cookies: str = "") -> Optional[requests.Response]:
     """
-    （原始版）发送HTTP请求（POST/GET），添加Cookie到请求头
+    发送HTTP请求，自动处理Cloudflare基础人机验证
     :param url: 请求地址
     :param method: 请求方法（POST/GET）
     :param headers: 请求头模板
@@ -136,6 +137,8 @@ def make_request(url: str, method: str, headers: Dict[str, str], data: Optional[
     :param cookies: 账号Cookie（可选）
     :return: 请求响应对象（失败返回None）
     """
+    # 创建自动处理Cloudflare验证的会话
+    scraper = cloudscraper.create_scraper()
     # 复制请求头模板，避免修改原模板
     session_headers = headers.copy()
     # 添加Cookie到请求头（GLaDOS鉴权用）
@@ -144,22 +147,29 @@ def make_request(url: str, method: str, headers: Dict[str, str], data: Optional[
     try:
         # 发送POST请求
         if method.upper() == 'POST':
-            response = requests.post(url, headers=session_headers, json=data)
+            response = scraper.post(url, headers=session_headers, json=data)
         # 发送GET请求
         elif method.upper() == 'GET':
-            response = requests.get(url, headers=session_headers)
+            response = scraper.get(url, headers=session_headers)
         # 不支持的请求方法
         else:
             logger.error(f"不支持的HTTP方法: {method}")
             return None
+
+        # 新增：打印响应前300字符，快速区分是Cloudflare拦截还是鉴权失败
+        logger.info(f"接口 {url} 响应前300字符: {response.text[:300]}")
 
         # 检查响应状态码（非200系列则视为失败）
         if not response.ok:
             logger.warning(f"请求 {url} 失败，状态码: {response.status_code}，响应内容: {response.text}")
             return None
         return response
+    except cloudscraper.exceptions.CloudflareException as e:
+        # 专门捕获Cloudflare验证失败的异常
+        logger.error(f"请求 {url} 被Cloudflare拦截，无法通过人机验证: {e}")
+        return None
     except requests.exceptions.RequestException as e:
-        # 捕获网络异常（如超时、连接失败）
+        # 捕获普通网络异常（如超时、连接失败）
         logger.error(f"请求 {url} 发生网络错误: {e}")
         return None
 
