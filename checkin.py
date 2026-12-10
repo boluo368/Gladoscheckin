@@ -53,12 +53,21 @@ EXCHANGE_URL = "https://glados.cloud/api/user/exchange" # 积分兑换接口
 # 签到接口POST请求参数
 CHECKIN_DATA = {"token": "glados.cloud"} 
 
-# HTTP请求头模板（模拟浏览器请求，避免被拦截）
+# HTTP请求头模板（完整模拟Chrome浏览器，提升鉴权通过率）
 HEADERS_TEMPLATE = {
-    'referer': 'https://glados.cloud/console/checkin',  # 来源页
-    'origin': "https://glados.cloud",                   # 域名
-    'user-agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/102.0.0.0 Safari/537.36",
-    'content-type': 'application/json;charset=UTF-8'    # 请求体格式
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Referer": "https://glados.cloud/console/checkin",
+    "Origin": "https://glados.cloud",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "Connection": "keep-alive"
 }
 
 # 积分兑换计划对应的积分要求（key=计划名称，value=所需积分）
@@ -135,7 +144,7 @@ def make_request(url: str, method: str, headers: Dict[str, str], data: Optional[
     try:
         # 发送POST请求
         if method.upper() == 'POST':
-            response = requests.post(url, headers=session_headers, data=json.dumps(data))
+            response = requests.post(url, headers=session_headers, json=data)
         # 发送GET请求
         elif method.upper() == 'GET':
             response = requests.get(url, headers=session_headers)
