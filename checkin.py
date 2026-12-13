@@ -1,5 +1,3 @@
-import cloudscraper
-import requests
 import json
 import os
 import logging
@@ -8,17 +6,8 @@ import time
 import random
 from typing import Dict, List, Optional, Tuple
 from pypushdeer import PushDeer
-
-
-def parse_cookie_str(cookie_str: str) -> Dict[str, str]:
-    """把 cookie 字符串转为字典"""
-    cookie_dict = {}
-    for item in cookie_str.split(";"):
-        item = item.strip()
-        if "=" in item:
-            k, v = item.split("=", 1)
-            cookie_dict[k] = v
-    return cookie_dict
+from playwright.sync_api import sync_playwright, BrowserContext, Page
+from playwright_stealth import stealth_sync
 
 
 def beijing_time_converter(timestamp):
@@ -45,27 +34,59 @@ CHECKIN_URL = "https://glados.cloud/api/user/checkin"
 STATUS_URL = "https://glados.cloud/api/user/status"
 POINTS_URL = "https://glados.cloud/api/user/points"
 EXCHANGE_URL = "https://glados.cloud/api/user/exchange"
-
-CHECKIN_DATA = {"token": "glados.cloud"}
-
-HEADERS_TEMPLATE = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    "Referer": "https://glados.cloud/console/checkin",
-    "Origin": "https://glados.cloud",
-    "Content-Type": "application/json;charset=UTF-8",
-    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "Connection": "keep-alive"
-}
+CHECKIN_PAGE_URL = "https://glados.cloud/console/checkin"
 
 EXCHANGE_POINTS = {"plan100": 100, "plan200": 200, "plan500": 500}
 EXCHANGE_GRADES = [(100, 10), (200, 30), (500, 100)]
+
+
+def parse_cookie_to_playwright(cookie_str: str) -> List[Dict]:
+    """把 cookie 字符串转为 Playwright 要求的格式"""
+    cookies = []
+    for item in cookie_str.split(";"):
+        item = item.strip()
+        if "=" in item:
+            name, value = item.split("=", 1)
+            cookies.append({
+                "name": name,
+                "value": value,
+                "domain": ".glados.cloud",
+                "path": "/",
+                "httpOnly": False,
+                "secure": True
+            })
+    return cookies
+
+
+def human_like_mouse_move(page: Page, selector: str):
+    """模拟真人鼠标曲线移动到目标元素"""
+    element = page.locator(selector)
+    box = element.bounding_box()
+    if not box:
+        return
+    # 目标点加随机偏移，不精准点在中心
+    target_x = box["x"] + random.randint(5, int(box["width"] - 5))
+    target_y = box["y"] + random.randint(5, int(box["height"] - 5))
+    # 分多段移动，模拟人手曲线
+    steps = random.randint(15, 30)
+    start_x = random.randint(100, 800)
+    start_y = random.randint(100, 500)
+    for i in range(steps):
+        progress = i / steps
+        # 加正弦偏移，模拟手抖动
+        x = start_x + (target_x - start_x) * progress + random.randint(-3, 3)
+        y = start_y + (target_y - start_y) * progress + random.randint(-2, 2)
+        page.mouse.move(x, y)
+        time.sleep(random.uniform(0.01, 0.03))
+
+
+def human_like_scroll(page: Page):
+    """模拟真人随机滚动页面"""
+    scroll_height = random.randint(100, 400)
+    for _ in range(random.randint(2, 4)):
+        page.mouse.wheel(0, random.randint(50, 150))
+        time.sleep(random.uniform(0.2, 0.5))
+    time.sleep(random.uniform(0.5, 1.2))
 
 
 def load_config() -> Tuple[str, List[str], str]:
@@ -104,40 +125,29 @@ def load_config() -> Tuple[str, List[str], str]:
     return push_key, cookies_list, exchange_plan
 
 
-def make_request(url: str, method: str, headers: Dict[str, str], data: Optional[Dict] = None, cookie_str: str = "") -> Optional[requests.Response]:
-    # 每个请求前随机停顿
-    time.sleep(random.uniform(0.8, 2.2))
-    scraper = cloudscraper.create_scraper()
-    session_headers = headers.copy()
-    # 不再手动加 cookie 头，交给 scraper 会话
-    session_headers.pop("cookie", None)
-    scraper.cookies.update(parse_cookie_str(cookie_str))
-
+def api_request(context: BrowserContext, url: str, method: str, data: Optional[Dict] = None) -> Optional[Dict]:
+    """在浏览器上下文内调用 API，共享 Cookie 和验证状态"""
+    time.sleep(random.uniform(0.8, 2.0))
     try:
         if method.upper() == 'POST':
-            response = scraper.post(url, headers=session_headers, json=data)
+            response = context.request.post(url, data=data)
         elif method.upper() == 'GET':
-            response = scraper.get(url, headers=session_headers)
+            response = context.request.get(url)
         else:
             logger.error(f"不支持的HTTP方法: {method}")
             return None
 
-        logger.info(f"接口 {url} 响应前300字符: {response.text[:300]}")
+        logger.info(f"接口 {url} 响应前300字符: {response.text()[:300]}")
         if not response.ok:
-            logger.warning(f"请求 {url} 失败，状态码: {response.status_code}，响应内容: {response.text}")
+            logger.warning(f"请求 {url} 失败，状态码: {response.status}，响应内容: {response.text()}")
             return None
-        return response
-    except cloudscraper.exceptions.CloudflareException as e:
-        logger.error(f"请求 {url} 被Cloudflare拦截，无法通过人机验证: {e}")
-        return None
-    except requests.exceptions.RequestException as e:
-        logger.error(f"请求 {url} 发生网络错误: {e}")
+        return response.json()
+    except Exception as e:
+        logger.error(f"请求 {url} 出错: {e}")
         return None
 
 
-def checkin_and_process(cookie: str, exchange_plan: str) -> Tuple[str, str, str, str, str, str]:
-    # 账号之间也随机停顿
-    time.sleep(random.uniform(2, 4))
+def checkin_and_process(context: BrowserContext, exchange_plan: str) -> Tuple[str, str, str, str, str, str]:
     status_msg = "签到请求失败"
     points_gained = "0"
     remaining_days = "获取剩余天数失败"
@@ -145,102 +155,132 @@ def checkin_and_process(cookie: str, exchange_plan: str) -> Tuple[str, str, str,
     exchange_msg = "兑换跳过或失败"
     user_email = "获取邮箱失败"
 
-    checkin_response = make_request(CHECKIN_URL, 'POST', HEADERS_TEMPLATE, CHECKIN_DATA, cookie_str=cookie)
-    if not checkin_response:
-        return status_msg, points_gained, remaining_days, remaining_points, exchange_msg, user_email
+    page = context.new_page()
+    # 注入反检测隐身脚本
+    stealth_sync(page)
+    
+    checkin_response_data = None
+
+    # 监听签到接口响应，捕获返回结果
+    def handle_response(response):
+        nonlocal checkin_response_data
+        if CHECKIN_URL in response.url:
+            try:
+                checkin_response_data = response.json()
+            except:
+                pass
+
+    page.on("response", handle_response)
 
     try:
-        checkin_data = checkin_response.json()
-        response_message = checkin_data.get('message', '无消息字段')
-        points_gained = str(checkin_data.get('points', 0))
-        response_code = checkin_data.get('code', -1)
-        response_lower = response_message.lower()
+        # 访问签到页面
+        page.goto(CHECKIN_PAGE_URL, wait_until="domcontentloaded", timeout=60000)
+        time.sleep(random.uniform(2, 4))
+        
+        # 真人模拟：随机滚动 + 随机停留
+        human_like_scroll(page)
+        time.sleep(random.uniform(1, 2))
 
-        is_repeat = (
-            "today's observation logged" in response_lower
-            or "return tomorrow" in response_lower
-            or "repeat" in response_lower
-            or "already" in response_lower
-            or "已签到" in response_message
-            or "明天再来" in response_message
-        )
+        # 真人模拟：鼠标曲线移动到签到按钮，悬停再点击
+        human_like_mouse_move(page, 'button:has-text("签到")')
+        time.sleep(random.uniform(0.5, 1.2))
+        
+        # 点击签到
+        page.locator('button:has-text("签到")').click()
+        page.wait_for_load_state("networkidle", timeout=15000)
+        time.sleep(random.uniform(1.5, 3))
 
-        if is_repeat:
-            status_msg = "重复签到，明天再来"
-            points_gained = "0"
-        elif response_code == 0:
-            got_points = checkin_data.get('points', 0)
-            if got_points > 0:
-                status_msg = f"签到成功，获得 {points_gained} 积分"
-            else:
-                status_msg = "重复签到，明天再来"
-                points_gained = "0"
-        else:
-            status_msg = f"签到失败：{response_message}"
-            points_gained = "0"
-    except json.JSONDecodeError:
-        logger.error(f"解析签到响应失败: {checkin_response.text}")
+    except Exception as e:
+        logger.error(f"页面签到操作失败: {e}")
+        page.close()
         return status_msg, points_gained, remaining_days, remaining_points, exchange_msg, user_email
 
-    status_response = make_request(STATUS_URL, 'GET', HEADERS_TEMPLATE, cookie_str=cookie)
-    if status_response:
+    page.close()
+
+    # 解析签到结果
+    if checkin_response_data:
         try:
-            status_data = status_response.json()
+            response_message = checkin_response_data.get('message', '无消息字段')
+            points_gained = str(checkin_response_data.get('points', 0))
+            response_code = checkin_response_data.get('code', -1)
+            response_lower = response_message.lower()
+
+            is_repeat = (
+                "today's observation logged" in response_lower
+                or "return tomorrow" in response_lower
+                or "repeat" in response_lower
+                or "already" in response_lower
+                or "已签到" in response_message
+                or "明天再来" in response_message
+            )
+
+            if is_repeat:
+                status_msg = "重复签到，明天再来"
+                points_gained = "0"
+            elif response_code == 0:
+                got_points = checkin_response_data.get('points', 0)
+                if got_points > 0:
+                    status_msg = f"签到成功，获得 {points_gained} 积分"
+                else:
+                    status_msg = "重复签到，明天再来"
+                    points_gained = "0"
+            else:
+                status_msg = f"签到失败：{response_message}"
+                points_gained = "0"
+        except Exception as e:
+            logger.error(f"解析签到响应失败: {e}")
+    else:
+        status_msg = "未捕获到签到响应"
+
+    # 查询账号状态
+    status_data = api_request(context, STATUS_URL, 'GET')
+    if status_data:
+        try:
             user_email = status_data.get('data', {}).get('email', '获取邮箱失败')
             left_days_float = status_data.get('data', {}).get('leftDays', None)
             if left_days_float is not None:
                 remaining_days = f"{int(float(left_days_float))} 天"
             else:
                 remaining_days = "获取剩余天数失败 (响应结构异常)"
-        except json.JSONDecodeError:
-            logger.error(f"解析状态响应失败: {status_response.text}")
-            remaining_days = "获取剩余天数失败 (JSON解析错误)"
-        except (ValueError, TypeError):
-            logger.error(f"解析剩余天数出错: {status_data.get('data', {}).get('leftDays', 'unknown')}")
-            remaining_days = "获取剩余天数失败 (数值转换错误)"
-    else:
-        remaining_days = "获取剩余天数失败 (HTTP请求失败)"
+        except Exception as e:
+            logger.error(f"解析状态响应失败: {e}")
+            remaining_days = "获取剩余天数失败 (解析错误)"
 
-    points_response = make_request(POINTS_URL, 'GET', HEADERS_TEMPLATE, cookie_str=cookie)
-    points_data = {}
-    if points_response:
+    # 查询账号积分
+    points_data = api_request(context, POINTS_URL, 'GET')
+    if points_data:
         try:
-            points_data = points_response.json()
             points_float = points_data.get('points', None)
             if points_float is not None:
                 remaining_points = f"{int(float(points_float))} 积分"
             else:
                 remaining_points = "获取剩余积分失败 (响应结构异常)"
-        except json.JSONDecodeError:
-            logger.error(f"解析积分响应失败: {points_response.text}")
-            remaining_points = "获取剩余积分失败 (JSON解析错误)"
-        except (ValueError, TypeError):
-            logger.error(f"解析剩余积分出错: {points_data.get('points', 'unknown')}")
-            remaining_points = "获取剩余积分失败 (数值转换错误)"
-    else:
-        remaining_points = "获取剩余积分失败 (HTTP请求失败)"
+        except Exception as e:
+            logger.error(f"解析积分响应失败: {e}")
+            remaining_points = "获取剩余积分失败 (解析错误)"
 
+    # 积分兑换逻辑
     current_points_numeric = 0
     try:
-        current_points_numeric = int(float(points_data.get('points', 0)))
+        if points_data:
+            current_points_numeric = int(float(points_data.get('points', 0)))
     except (ValueError, TypeError):
         logger.warning(f"无法解析积分数值，跳过兑换判断: {remaining_points}")
 
     required_points = EXCHANGE_POINTS.get(exchange_plan, 500)
     if current_points_numeric >= required_points:
         logger.info(f"积分充足，执行兑换: {exchange_plan} (需{required_points}分，当前{current_points_numeric}分)")
-        exchange_response = make_request(EXCHANGE_URL, 'POST', HEADERS_TEMPLATE, {"planType": exchange_plan}, cookie_str=cookie)
-        if exchange_response:
+        exchange_data = api_request(context, EXCHANGE_URL, 'POST', {"planType": exchange_plan})
+        if exchange_data:
             try:
-                exchange_data = exchange_response.json()
                 code = exchange_data.get('code', -1)
                 if code == 0:
                     exchange_msg = f"兑换成功：{exchange_plan}"
                 else:
                     detailed_msg = exchange_data.get('message', "未知错误")
                     exchange_msg = f"兑换失败: {exchange_plan}, 错误码: {code}, 详情: {detailed_msg}"
-            except json.JSONDecodeError:
-                logger.error(f"解析兑换响应失败: {exchange_response.text}")
+            except Exception as e:
+                logger.error(f"解析兑换响应失败: {e}")
                 exchange_msg = f"兑换响应解析失败: {exchange_plan}"
         else:
             exchange_msg = f"兑换请求失败：{exchange_plan}"
@@ -291,33 +331,67 @@ def format_push_content(results: List[Dict[str, str]]) -> Tuple[str, str]:
 
 
 def main():
-    try:
-        push_key, cookies_list, exchange_plan = load_config()
-        if not cookies_list:
-            logger.error("未找到有效Cookie，程序退出。")
-            title, content = "GLaDOS签到结果", "# 未找到有效的Cookie，请检查环境变量配置！"
-        else:
-            results = []
-            for idx, cookie in enumerate(cookies_list, 1):
-                logger.info(f"开始处理第 {idx} 个账号...")
-                status, points, days, points_total, exchange, email = checkin_and_process(cookie, exchange_plan)
-                results.append({
-                    'status': status,
-                    'points': points,
-                    'days': days,
-                    'points_total': points_total,
-                    'exchange': exchange,
-                    'email': email
-                })
-            title, content = format_push_content(results)
-            logger.info(f"推送标题: {title}")
-            logger.info(f"推送内容:\n{content}")
-    except Exception as e:
-        logger.error(f"程序执行出错: {e}", exc_info=True)
-        push_time = datetime.datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        title = "GLaDOS签到结果"
-        content = f"❌ 脚本执行出错：{str(e)}\n\n📅 推送时间（北京时间）：{push_time}"
+    push_key, cookies_list, exchange_plan = load_config()
 
+    if not cookies_list:
+        logger.error("未找到有效Cookie，程序退出。")
+        title, content = "GLaDOS签到结果", "# 未找到有效的Cookie，请检查环境变量配置！"
+    else:
+        results = []
+        with sync_playwright() as p:
+            # 启动浏览器：无头模式 + 反检测参数 + 适配Linux环境
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--start-maximized'
+                ]
+            )
+
+            for idx, cookie_str in enumerate(cookies_list, 1):
+                logger.info(f"开始处理第 {idx} 个账号...")
+                time.sleep(random.uniform(3, 6))
+
+                # 创建独立上下文，加载对应 Cookie
+                context = browser.new_context(
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    viewport={"width": 1280, "height": 720},
+                    locale="zh-CN"
+                )
+                context.add_cookies(parse_cookie_to_playwright(cookie_str))
+
+                try:
+                    status, points, days, points_total, exchange, email = checkin_and_process(context, exchange_plan)
+                    results.append({
+                        'status': status,
+                        'points': points,
+                        'days': days,
+                        'points_total': points_total,
+                        'exchange': exchange,
+                        'email': email
+                    })
+                except Exception as e:
+                    logger.error(f"第 {idx} 个账号处理出错: {e}", exc_info=True)
+                    results.append({
+                        'status': f"处理异常：{str(e)}",
+                        'points': "0",
+                        'days': "获取失败",
+                        'points_total': "获取失败",
+                        'exchange': "跳过",
+                        'email': "获取失败"
+                    })
+                finally:
+                    context.close()
+
+            browser.close()
+
+        title, content = format_push_content(results)
+        logger.info(f"推送标题: {title}")
+        logger.info(f"推送内容:\n{content}")
+
+    # 发送推送
     if not push_key:
         logger.info("未配置推送密钥，跳过推送。")
     else:
